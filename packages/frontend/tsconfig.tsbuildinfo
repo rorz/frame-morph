@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/filmstrip.tsx","./src/components/generationgroups.tsx","./src/components/operationpanel.tsx","./src/components/previewpane.tsx","./src/components/ui.tsx","./src/lib/api.ts","./src/lib/frameedits.ts","./src/lib/usejobs.ts","./vite.config.ts"],"version":"5.9.3"}

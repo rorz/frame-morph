@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+
+# local env / secrets
+.env
+.env.local
+*.vertex.json
+service-account*.json
+
+# generated project data
+data/
+packages/backend/data/
+
+# keep private test inputs out of git
+private/

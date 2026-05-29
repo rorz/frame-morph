@@ -1,0 +1,162 @@
+@import "tailwindcss";
+
+/*
+ * FrameMorph — "Windows 95 Daylight" design system.
+ *
+ * Win95 bones (beveled chrome, square corners, chunky controls) in the
+ * authentic light battleship-grey palette. A single grey ramp — `mist` —
+ * carries everything, including selection/active states, which read as
+ * high-contrast VALUE shifts rather than a color pop. Pure, disciplined Win95.
+ */
+
+@theme {
+  /* --- The mist ramp: cold-tinted desaturated greys, light -> near-black --- */
+  --color-mist-50: #f4f6f7;
+  --color-mist-100: #e6eaec;
+  --color-mist-200: #c9d1d4;
+  --color-mist-300: #a6b1b6;
+  --color-mist-400: #7d898f;
+  --color-mist-500: #5c676c;
+  --color-mist-600: #454e52;
+  --color-mist-700: #333b3e;
+  --color-mist-800: #232a2c;
+  --color-mist-900: #161b1d;
+  --color-mist-950: #0c0f10;
+
+  /* Semantic surface aliases (light battleship-grey Win95 surfaces). */
+  --color-chrome: var(--color-mist-300); /* window chrome / panels */
+  --color-chrome-face: var(--color-mist-300); /* raised button faces */
+  --color-well: #ffffff; /* inset wells (inputs, timeline, video) */
+  --color-ink: var(--color-mist-950); /* primary text */
+  --color-ink-dim: var(--color-mist-800); /* secondary text */
+
+  /*
+   * Win95 3D bevel ramp (classic 4-tone edge):
+   *   lighter = brightest highlight (top-left outer)
+   *   light   = soft highlight     (top-left inner)
+   *   dark    = soft shadow        (bottom-right inner)
+   *   darker  = deepest shadow     (bottom-right outer)
+   */
+  --bevel-lighter: #ffffff;
+  --bevel-light: var(--color-mist-100);
+  --bevel-dark: var(--color-mist-500);
+  --bevel-darker: var(--color-mist-800);
+
+  --font-sans: "MS Sans Serif", "Segoe UI", Tahoma, system-ui, sans-serif;
+  --font-mono: "Consolas", "Courier New", ui-monospace, monospace;
+
+  --radius-none: 0px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-mist-300);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 700;
+    -webkit-font-smoothing: none; /* crisp, pixelly Win95 text */
+    image-rendering: pixelated;
+    user-select: none;
+  }
+
+  /* Noir scrollbars styled to match the chrome. */
+  ::-webkit-scrollbar {
+    width: 16px;
+    height: 16px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--color-mist-100);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-chrome-face);
+    border: 2px solid;
+    border-color: var(--bevel-lighter) var(--bevel-darker) var(--bevel-darker)
+      var(--bevel-lighter);
+  }
+}
+
+/*
+ * Win95 bevel utilities. The whole 3D look comes from a crisp 4-tone double
+ * edge built purely from layered inset box-shadows (no blur, no border) so the
+ * 3D illusion reads sharply at any surface value and never eats layout space.
+ *   .bevel-out  — raised (buttons, panels, windows at rest)
+ *   .bevel-in   — sunken (wells, pressed buttons, inputs)
+ */
+@utility bevel-out {
+  /* outer edge */
+  box-shadow:
+    inset 1px 1px 0 0 var(--bevel-lighter),
+    inset -1px -1px 0 0 var(--bevel-darker),
+    /* inner edge */
+    inset 2px 2px 0 0 var(--bevel-light),
+    inset -2px -2px 0 0 var(--bevel-dark);
+}
+
+@utility bevel-in {
+  /* outer edge */
+  box-shadow:
+    inset 1px 1px 0 0 var(--bevel-darker),
+    inset -1px -1px 0 0 var(--bevel-lighter),
+    /* inner edge */
+    inset 2px 2px 0 0 var(--bevel-dark),
+    inset -2px -2px 0 0 var(--bevel-light);
+}
+
+/* Thin single-line sunken edge for inputs (tighter than full bevel-in). */
+@utility bevel-field {
+  box-shadow: inset 1px 1px 0 0 var(--bevel-dark), inset -1px -1px 0 0
+    var(--bevel-lighter);
+  border: 1px solid var(--color-mist-400);
+}
+
+/* Selected frame in the filmstrip: high-contrast dark selection ring. */
+@utility selected-noir {
+  outline: 2px solid var(--color-mist-900);
+  outline-offset: -2px;
+  box-shadow: 0 0 0 1px var(--color-mist-50), 0 0 12px 0 rgb(12 15 16 / 0.35);
+}
+
+/*
+ * Animated diagonal "barber pole" stripes — the universal Win95 working/busy
+ * cue. Used on busy buttons and per-frame processing overlays.
+ */
+@keyframes busy-march {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 22px 0;
+  }
+}
+
+@utility busy-stripes {
+  background-color: var(--color-mist-300);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--color-mist-400) 0,
+    var(--color-mist-400) 6px,
+    var(--color-mist-300) 6px,
+    var(--color-mist-300) 11px
+  );
+  animation: busy-march 0.6s linear infinite;
+}
+
+/* Translucent stripe overlay for a frame currently being processed. */
+@utility processing-overlay {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgb(12 15 16 / 0.55) 0,
+    rgb(12 15 16 / 0.55) 7px,
+    rgb(244 246 247 / 0.45) 7px,
+    rgb(244 246 247 / 0.45) 14px
+  );
+  animation: busy-march 0.6s linear infinite;
+}

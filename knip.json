@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unjs.io/schema.json",
+  "workspaces": {
+    "packages/backend": {
+      "entry": ["src/index.ts"],
+      "project": ["src/**/*.ts"]
+    },
+    "packages/frontend": {
+      "project": ["src/**/*.{ts,tsx}"],
+      "ignoreDependencies": ["tailwindcss", "media-chrome"]
+    }
+  }
+}
