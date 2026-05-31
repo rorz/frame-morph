@@ -1,0 +1,64 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "frame-morph-backend",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-05-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  // Non-sensitive config only. Secrets (the service-account JSON) are NOT here —
+  // they live in .dev.vars locally and `wrangler secret put` in production.
+  "vars": {
+    "GOOGLE_VERTEX_PROJECT": "kenobi-x",
+    "GOOGLE_VERTEX_LOCATION": "global",
+    "NANO_BANANA_MODEL": "gemini-3.1-flash-image",
+    "VEO_MODEL": "veo-3.1-generate-001",
+    "AI_STUB": "false",
+    "LOG_LEVEL": "info",
+    // Base URL the ffmpeg Container uses to call back to this Worker for R2 I/O.
+    // Empty in dev -> defaults to host.docker.internal:<port>. Set to the
+    // deployed Worker URL in production.
+    "CALLBACK_BASE": ""
+  },
+  // Declare required secrets: validated on deploy, drives type generation, and
+  // scopes which .dev.vars keys are loaded locally.
+  "secrets": {
+    "required": ["GOOGLE_SA_JSON"]
+  },
+  // Project + group media (manifests, frames, edits, outputs, candidates).
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "frame-morph-media"
+    }
+  ],
+  // ffmpeg/ffprobe as a Container (split/probe/thumbs/resize/blend/stitch).
+  "containers": [
+    {
+      "class_name": "FfmpegContainer",
+      "image": "./ffmpeg/Dockerfile",
+      "instance_type": "standard-2",
+      "max_instances": 5
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FFMPEG",
+        "class_name": "FfmpegContainer"
+      },
+      {
+        "name": "PROJECT_HUB",
+        "class_name": "ProjectHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["FfmpegContainer", "ProjectHub"]
+    }
+  ]
+}

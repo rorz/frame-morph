@@ -1,7 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "types": ["bun"]
+    "types": ["./worker-configuration.d.ts"]
   },
-  "include": ["src"]
+  "include": ["src", "worker-configuration.d.ts"]
 }

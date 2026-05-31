@@ -158,7 +158,6 @@ export const api = {
       method: "POST",
     }).then(json<ProjectManifest>),
 
-  groupEventsUrl: (groupId: string) => `${GROUPS}/${groupId}/events`,
   candidateUrl: (groupId: string, name: string) =>
     `/media/groups/${groupId}/candidates/${name}`,
 
@@ -175,6 +174,16 @@ export const api = {
   sourceUrl: (projectId: string) => `/media/${projectId}/source`,
   outputUrl: (projectId: string, name: string) =>
     `/media/${projectId}/outputs/${name}`,
-  eventsUrl: (projectId: string, opId: string) =>
-    `${BASE}/${projectId}/operations/${opId}/events`,
+
+  // WebSocket progress. The Worker's ProjectHub DO broadcasts {channel, event}.
+  // Op progress is keyed by the project DO (pass ?project=).
+  opWsUrl: (projectId: string, opId: string) =>
+    `${wsBase()}/api/ws/op/${opId}?project=${projectId}`,
+  groupWsUrl: (groupId: string) => `${wsBase()}/api/ws/group/${groupId}`,
 };
+
+/** ws:// origin matching the current page (Vite proxies /api to the Worker). */
+function wsBase(): string {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}`;
+}

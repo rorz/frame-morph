@@ -1,26 +1,66 @@
 /**
- * Shared structured logger (pino).
+ * Shared structured logger — Workers-safe (plain console JSON).
  *
- * Pretty-printed in dev for readability; set LOG_LEVEL=debug (or trace) to see
- * per-frame model calls and full error objects. Use `log.child({ ... })` to
- * tag a sub-system (e.g. `image`, `video`, `op`, `group`) so related lines are
- * easy to filter.
+ * Cloudflare's observability ingests structured console output, so we emit one
+ * JSON object per line. The API mirrors the old pino surface so call sites stay
+ * unchanged: `log.child({ ... })` tags a sub-system, and `log.info(obj, msg)` /
+ * `debug` / `warn` / `error` log a message with structured context.
  */
 
-import { pino } from "pino";
-import { env } from "./env.ts";
+type Level = "debug" | "info" | "warn" | "error";
+const ORDER: Record<Level, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 
-export const log = pino({
-  level: env.LOG_LEVEL,
-  transport: {
-    target: "pino-pretty",
-    options: {
-      colorize: true,
-      translateTime: "HH:MM:ss.l",
-      ignore: "pid,hostname",
-    },
-  },
-});
+// Workers have no process.env at module load in the same way; default to "info".
+// (LOG_LEVEL from the binding can be applied per-request via `setLevel`.)
+let threshold: number = ORDER.info;
+
+export function setLevel(level: string): void {
+  if (level in ORDER) threshold = ORDER[level as Level];
+}
+
+class Logger {
+  constructor(private readonly bindings: Record<string, unknown> = {}) {}
+
+  child(bindings: Record<string, unknown>): Logger {
+    return new Logger({ ...this.bindings, ...bindings });
+  }
+
+  private emit(level: Level, obj: unknown, msg?: string): void {
+    if (ORDER[level] < threshold) return;
+    let context: Record<string, unknown>;
+    let message = msg;
+    if (typeof obj === "string") {
+      message = obj;
+      context = {};
+    } else {
+      context = (obj as Record<string, unknown>) ?? {};
+    }
+    const line = {
+      level,
+      time: new Date().toISOString(),
+      msg: message,
+      ...this.bindings,
+      ...context,
+    };
+    const out = level === "error" || level === "warn" ? console.error : console.log;
+    out(JSON.stringify(line));
+  }
+
+  debug(obj: unknown, msg?: string): void {
+    this.emit("debug", obj, msg);
+  }
+  info(obj: unknown, msg?: string): void {
+    this.emit("info", obj, msg);
+  }
+  warn(obj: unknown, msg?: string): void {
+    this.emit("warn", obj, msg);
+  }
+  error(obj: unknown, msg?: string): void {
+    this.emit("error", obj, msg);
+  }
+}
+
+export const log = new Logger();
 
 /** Normalise unknown thrown values into a structured, fully-logged shape. */
 export function errInfo(err: unknown): {

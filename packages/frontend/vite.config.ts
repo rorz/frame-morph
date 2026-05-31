@@ -10,9 +10,11 @@ export default defineConfig({
     port: 5173,
     proxy: {
       // Backend API + frame/media static serving proxied during dev.
+      // ws:true on /api so the progress WebSocket (/api/ws/...) is proxied too.
       "/api": {
         target: `http://localhost:${BACKEND_PORT}`,
         changeOrigin: true,
+        ws: true,
       },
       "/media": {
         target: `http://localhost:${BACKEND_PORT}`,

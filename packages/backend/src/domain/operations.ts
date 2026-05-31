@@ -12,7 +12,7 @@
 
 import type { ImageEngine } from "../ai/image.ts";
 import { errInfo, log } from "../log.ts";
-import { blendFrames, resizeFramePng } from "../media/ffmpeg.ts";
+import { blendFramePng, resizeFramePng } from "../media/ffmpeg.ts";
 import type { FrameEditResult, Operation } from "./types.ts";
 
 const opLog = log.child({ sys: "op" });
@@ -52,8 +52,52 @@ function interlaceWeight(op: Operation, pos: number, total: number): number {
   return w;
 }
 
-/** Concurrency cap so a big selection doesn't hammer the API all at once. */
-const MAX_CONCURRENCY = 4;
+/** Retry transient failures (rate limits / 5xx) with exponential backoff. */
+const MAX_ATTEMPTS = 5;
+const BASE_DELAY_MS = 2000;
+
+/**
+ * Max frames edited at once. NOT unbounded — each frame holds a slow Vertex
+ * fetch (~50s waiting for headers) plus an ffmpeg-Container call, and both
+ * Workers' "6 simultaneous open connections per invocation" cap and the
+ * Container pool (`max_instances` in wrangler.jsonc) make a full fan-out
+ * serialize into slow, rate-limited waves instead of running in parallel.
+ * Keep this at/under both ceilings (currently 5 container instances, 6 conns).
+ */
+const EDIT_CONCURRENCY = 5;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Run `task` over `items` with at most `limit` in flight at once, preserving
+ * input order in the results. A fixed worker pool (the same pattern the ffmpeg
+ * server uses for R2 uploads) — backpressure beats `Promise.all` here.
+ */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  task: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const i = cursor++;
+      results[i] = await task(items[i] as T, i);
+    }
+  };
+  const workers = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: workers }, worker));
+  return results;
+}
+
+function isTransient(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  // Vertex rate-limit / transient server errors.
+  return /\b(429|RESOURCE_EXHAUSTED|503|502|500|UNAVAILABLE|deadline)\b/i.test(
+    msg,
+  );
+}
 
 /** Edit a single frame independently; never throws (failures -> error result). */
 async function editFrame(
@@ -63,36 +107,77 @@ async function editFrame(
   progress: { done: number; total: number },
   weight: number,
 ): Promise<FrameEditResult> {
-  try {
-    const src = await ctx.loadFrame(index);
-    const out = await ctx.engine.editFrame({
-      image: src,
-      prompt: op.prompt,
-      width: ctx.width,
-      height: ctx.height,
-    });
-    // Force the edit back to the exact source resolution so frames stay uniform.
-    const sized = await resizeFramePng(out.image, ctx.width, ctx.height);
-    // Boundary interlace: fade the edit toward the original at the edges.
-    const image = weight < 1 ? await blendFrames(src, sized, weight) : sized;
-    const path = await ctx.saveEdit(index, image);
-    progress.done++;
-    ctx.onProgress?.(progress.done, progress.total, index);
-    return { index, path, status: "ok" };
-  } catch (err) {
-    progress.done++;
-    ctx.onProgress?.(progress.done, progress.total, index);
-    opLog.error({ opId: op.id, index, ...errInfo(err) }, "frame edit failed");
-    return {
-      index,
-      path: "",
-      status: "error",
-      error: err instanceof Error ? err.message : String(err),
-    };
+  const startedAt = Date.now();
+  opLog.info({ opId: op.id, index }, "frame: start");
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      const src = await ctx.loadFrame(index);
+      const out = await ctx.engine.editFrame({
+        image: src,
+        prompt: op.prompt,
+        width: ctx.width,
+        height: ctx.height,
+      });
+      // Force the edit back to the exact source resolution.
+      const sized = await resizeFramePng(out.image, ctx.width, ctx.height);
+      // Boundary interlace: fade the edit toward the original at the edges.
+      const image = weight < 1 ? await blendFramePng(src, sized, weight) : sized;
+      const path = await ctx.saveEdit(index, image);
+      progress.done++;
+      ctx.onProgress?.(progress.done, progress.total, index);
+      opLog.info(
+        { opId: op.id, index, attempt, ms: Date.now() - startedAt },
+        "frame: ok",
+      );
+      return { index, path, status: "ok" };
+    } catch (err) {
+      const transient = isTransient(err);
+      opLog.warn(
+        {
+          opId: op.id,
+          index,
+          attempt,
+          transient,
+          ...errInfo(err),
+        },
+        "frame: attempt failed",
+      );
+      if (transient && attempt < MAX_ATTEMPTS) {
+        // Exponential backoff with jitter.
+        const delay = BASE_DELAY_MS * 2 ** (attempt - 1) + Math.random() * 1000;
+        opLog.info({ opId: op.id, index, attempt, delayMs: Math.round(delay) }, "frame: backing off");
+        await sleep(delay);
+        continue;
+      }
+      progress.done++;
+      ctx.onProgress?.(progress.done, progress.total, index);
+      opLog.error(
+        { opId: op.id, index, attempts: attempt, ...errInfo(err) },
+        "frame: failed (giving up)",
+      );
+      return {
+        index,
+        path: "",
+        status: "error",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
+  // Unreachable, but satisfies the type checker.
+  return { index, path: "", status: "error", error: "exhausted retries" };
 }
 
-/** Edit every selected frame independently, in bounded-concurrency batches. */
+/**
+ * Edit every selected frame through a bounded worker pool. Each frame is an
+ * independent Vertex call + ffmpeg-Container round-trip; firing all of them at
+ * once doesn't make them parallel — it just queues against the Workers
+ * 6-connection cap and the Container pool, so a big selection devolved into
+ * slow waves that hammered Vertex quota (and melted local dev). We cap the
+ * in-flight count at `EDIT_CONCURRENCY` and let per-frame retry/backoff absorb
+ * the occasional rate limit. Wall-clock ~= ceil(frames / EDIT_CONCURRENCY) ×
+ * one frame's time.
+ */
 export async function runOperation(
   op: Operation,
   ctx: RunContext,
@@ -103,15 +188,26 @@ export async function runOperation(
     interlaceWeight(op, pos, indices.length),
   );
 
-  const results: FrameEditResult[] = [];
-  for (let i = 0; i < indices.length; i += MAX_CONCURRENCY) {
-    const batch = indices.slice(i, i + MAX_CONCURRENCY);
-    const settled = await Promise.all(
-      batch.map((idx, j) =>
-        editFrame(op, ctx, idx, progress, weightByPos[i + j] ?? 1),
-      ),
-    );
-    results.push(...settled);
-  }
+  opLog.info(
+    {
+      opId: op.id,
+      frames: indices.length,
+      concurrency: EDIT_CONCURRENCY,
+      prompt: op.prompt.slice(0, 80),
+    },
+    "operation: editing frames (bounded fan-out)",
+  );
+
+  const results = await mapWithConcurrency(
+    indices,
+    EDIT_CONCURRENCY,
+    (idx, j) => editFrame(op, ctx, idx, progress, weightByPos[j] ?? 1),
+  );
+
+  const ok = results.filter((r) => r.status === "ok").length;
+  opLog.info(
+    { opId: op.id, ok, failed: results.length - ok },
+    "operation: all frames settled",
+  );
   return results.sort((a, b) => a.index - b.index);
 }

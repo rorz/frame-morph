@@ -82,7 +82,7 @@ export function useJobs(onJobSettled?: () => void): {
   const [, force] = useState(0);
   const rerender = useCallback(() => force((n) => n + 1), []);
   const jobsRef = useRef<Map<string, Job>>(new Map());
-  const sourcesRef = useRef<Map<string, EventSource>>(new Map());
+  const socketsRef = useRef<Map<string, WebSocket>>(new Map());
 
   const startJob = useCallback(
     (projectId: string, opId: string, indices: number[]) => {
@@ -96,24 +96,30 @@ export function useJobs(onJobSettled?: () => void): {
       jobsRef.current.set(opId, job);
       rerender();
 
-      const es = new EventSource(api.eventsUrl(projectId, opId));
-      sourcesRef.current.set(opId, es);
+      const ws = new WebSocket(api.opWsUrl(projectId, opId));
+      socketsRef.current.set(opId, ws);
 
       const bust = `?v=${Date.now()}`;
 
       const settle = () => {
+        if (!job.active) return;
         job.active = false;
-        es.close();
-        sourcesRef.current.delete(opId);
+        ws.close();
+        socketsRef.current.delete(opId);
         rerender();
         onJobSettled?.();
       };
 
-      es.addEventListener("progress", (raw) => {
-        let evt: ProgressEvent;
+      ws.addEventListener("message", (raw) => {
+        let msg: { channel: string; event: ProgressEvent };
         try {
-          evt = JSON.parse((raw as MessageEvent).data) as ProgressEvent;
+          msg = JSON.parse(raw.data as string);
         } catch {
+          return;
+        }
+        const evt = msg.event;
+        if (evt.type === "done" || evt.type === "error") {
+          settle();
           return;
         }
         if (evt.lastIndex == null) return;
@@ -123,12 +129,8 @@ export function useJobs(onJobSettled?: () => void): {
         rerender();
       });
 
-      es.addEventListener("done", settle);
-      es.addEventListener("error", (raw) => {
-        // Typed error event carries data; a transport blip does not.
-        const data = (raw as MessageEvent).data;
-        if (typeof data === "string" && data.length > 0) settle();
-      });
+      ws.addEventListener("close", settle);
+      ws.addEventListener("error", settle);
     },
     [onJobSettled, rerender],
   );

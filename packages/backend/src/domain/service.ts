@@ -1,12 +1,11 @@
 /**
- * Project service — the orchestration layer the HTTP routes call into.
+ * Project service — the orchestration layer the routes call into.
  *
- * Ties together store + media engine + AI engine + operation runner. Holds
- * in-memory job state for SSE progress streaming.
+ * Ties together the R2 store + ffmpeg Container + AI engines + operation runner.
+ * Progress is published via the injectable `publish`/`publishGroup` sinks (wired
+ * to the ProjectHub Durable Object by the entry), so it works across isolates.
  */
 
-import { randomUUID } from "node:crypto";
-import { extname, join } from "node:path";
 import { imageEngine } from "../ai/image.ts";
 import { videoEngine } from "../ai/video.ts";
 import { errInfo, log } from "../log.ts";
@@ -25,117 +24,84 @@ import type {
 } from "./types.ts";
 
 const now = () => new Date().toISOString();
+const uuid = () => crypto.randomUUID();
 
-/** ---- Progress pub/sub for SSE ---- */
-type ProgressEvent = {
+/** Extension from an upload filename (defaults to .mp4). */
+function extname(name: string): string {
+  const i = name.lastIndexOf(".");
+  return i > 0 ? name.slice(i) : ".mp4";
+}
+
+/* ---- Progress sinks (wired to the ProjectHub DO by the entry) ---- */
+
+export type ProgressEvent = {
   type: "progress" | "done" | "error";
   done?: number;
   total?: number;
   lastIndex?: number;
   message?: string;
 };
-const subscribers = new Map<string, Set<(e: ProgressEvent) => void>>();
-
-export function subscribe(jobId: string, fn: (e: ProgressEvent) => void) {
-  let set = subscribers.get(jobId);
-  if (!set) {
-    set = new Set();
-    subscribers.set(jobId, set);
-  }
-  set.add(fn);
-  return () => {
-    set.delete(fn);
-  };
-}
-
-function emit(jobId: string, e: ProgressEvent) {
-  const set = subscribers.get(jobId);
-  if (!set) return;
-  for (const fn of set) fn(e);
-}
-
-/** ---- Generation-group pub/sub for SSE (separate channel) ---- */
 export type GroupEvent =
   | { type: "candidate"; candidate: GenerationCandidate }
   | { type: "done" }
   | { type: "error"; message: string };
 
-const groupSubscribers = new Map<string, Set<(e: GroupEvent) => void>>();
+type Publisher = (channel: string, event: unknown) => void;
+let publisher: Publisher = () => {};
 
-export function subscribeGroup(groupId: string, fn: (e: GroupEvent) => void) {
-  let set = groupSubscribers.get(groupId);
-  if (!set) {
-    set = new Set();
-    groupSubscribers.set(groupId, set);
-  }
-  set.add(fn);
-  return () => {
-    set.delete(fn);
-  };
+/** Set the sink that forwards events to subscribers (the DO). */
+export function setPublisher(fn: Publisher): void {
+  publisher = fn;
 }
 
-function emitGroup(groupId: string, e: GroupEvent) {
-  const set = groupSubscribers.get(groupId);
-  if (!set) return;
-  for (const fn of set) fn(e);
-}
+const emit = (opId: string, e: ProgressEvent) => publisher(`op:${opId}`, e);
+const emitGroup = (groupId: string, e: GroupEvent) =>
+  publisher(`group:${groupId}`, e);
 
-/** ---- Project creation ---- */
+/* ---- Project creation ---- */
 
 async function ingestVideo(
   manifest: ProjectManifest,
 ): Promise<ProjectManifest> {
   const id = manifest.id;
-  await store.ensureProjectDirs(id);
-  const videoAbs = store.projectPath(id, manifest.videoPath);
+  const srcKey = store.projectPath(id, manifest.videoPath);
+  const framePrefix = store.projectPath(id, "frames/");
+  const thumbPrefix = store.projectPath(id, "thumbs/");
 
-  manifest.video = await media.probe(videoAbs);
-
-  const framesDir = store.projectPath(id, "frames");
-  const count = await media.splitFrames(videoAbs, framesDir);
-  await media.makeThumbnails(framesDir, store.projectPath(id, "thumbs"));
+  // The Container reads/writes R2 directly (via the Worker callback); only
+  // metadata + keys cross the wire here.
+  manifest.video = await media.probe(srcKey);
+  const count = await media.splitFrames(srcKey, framePrefix);
+  await media.makeThumbnails(framePrefix, thumbPrefix, count);
 
   manifest.frames = Array.from({ length: count }, (_, i) => ({
     index: i + 1,
-    path: join("frames", store.frameName(i + 1)),
+    path: `frames/${store.frameName(i + 1)}`,
   }));
 
   await store.saveManifest(manifest);
   return manifest;
 }
 
+const pad = (n: number) => String(n).padStart(4, "0");
+
 export async function createFromUpload(
   name: string,
   originalName: string,
   bytes: ArrayBuffer,
 ): Promise<ProjectManifest> {
-  const id = randomUUID();
-  await store.ensureProjectDirs(id);
-  const ext = extname(originalName) || ".mp4";
+  const id = uuid();
+  const ext = extname(originalName);
   const videoRel = `source${ext}`;
-  await Bun.write(store.projectPath(id, videoRel), bytes);
+  await store.putBytes(store.projectPath(id, videoRel), bytes, "video/mp4");
 
-  const manifest: ProjectManifest = {
-    id,
-    name,
-    source: { kind: "upload", originalName },
-    videoPath: videoRel,
-    video: {
-      width: 0,
-      height: 0,
-      fps: 0,
-      frameCount: 0,
-      durationSec: 0,
-      codec: "",
-    },
-    frames: [],
-    operations: [],
-    runs: [],
-    outputs: [],
-    createdAt: now(),
-    updatedAt: now(),
-  };
-  await store.saveManifest(manifest);
+  const manifest = blankManifest(id, name, {
+    kind: "upload",
+    originalName,
+  });
+  manifest.videoPath = videoRel;
+  // Only persist once ingest (probe/split/thumbs) succeeds, so a mid-ingest
+  // failure never leaves a zombie `frames: 0` project in the list.
   return ingestVideo(manifest);
 }
 
@@ -145,24 +111,27 @@ async function createVeoProject(
   prompt: string,
   video: Uint8Array,
 ): Promise<ProjectManifest> {
-  const id = randomUUID();
-  await store.ensureProjectDirs(id);
+  const id = uuid();
   const videoRel = "source.mp4";
-  await Bun.write(store.projectPath(id, videoRel), video);
+  await store.putBytes(store.projectPath(id, videoRel), video, "video/mp4");
 
-  const manifest: ProjectManifest = {
+  const manifest = blankManifest(id, name, { kind: "veo", prompt });
+  manifest.videoPath = videoRel;
+  // Persist only after successful ingest (no zombie projects on failure).
+  return ingestVideo(manifest);
+}
+
+function blankManifest(
+  id: string,
+  name: string,
+  source: ProjectManifest["source"],
+): ProjectManifest {
+  return {
     id,
     name,
-    source: { kind: "veo", prompt },
-    videoPath: videoRel,
-    video: {
-      width: 0,
-      height: 0,
-      fps: 0,
-      frameCount: 0,
-      durationSec: 0,
-      codec: "",
-    },
+    source,
+    videoPath: "",
+    video: { width: 0, height: 0, fps: 0, frameCount: 0, durationSec: 0, codec: "" },
     frames: [],
     operations: [],
     runs: [],
@@ -170,8 +139,6 @@ async function createVeoProject(
     createdAt: now(),
     updatedAt: now(),
   };
-  await store.saveManifest(manifest);
-  return ingestVideo(manifest);
 }
 
 export async function createFromVeo(
@@ -182,64 +149,48 @@ export async function createFromVeo(
   return createVeoProject(name, prompt, result.video);
 }
 
-/** ---- Veo generation groups ---- */
+/* ---- Veo generation groups ---- */
 
-/** Hard cap on concurrent Veo tries per group. */
 const MAX_GROUP_TRIES = 10;
 
-/**
- * Create a generation group and fire N concurrent Veo tries in the background.
- * Returns immediately with the group in its initial "pending" state; callers
- * stream live updates via `subscribeGroup` (SSE) or re-fetch the group.
- */
 export async function createGroup(
   name: string,
   prompt: string,
   count: number,
 ): Promise<GenerationGroup> {
   const n = Math.max(1, Math.min(MAX_GROUP_TRIES, Math.floor(count)));
-  const id = randomUUID();
-  await store.ensureGroupDirs(id);
+  const id = uuid();
 
   const group: GenerationGroup = {
     id,
     name,
     prompt,
     candidates: Array.from({ length: n }, () => ({
-      id: randomUUID(),
+      id: uuid(),
       status: "pending" as const,
     })),
     createdAt: now(),
     updatedAt: now(),
   };
   await store.saveGroup(group);
-
-  // Fire-and-forget: run all tries concurrently, persist + emit as they land.
-  runGroupJob(group).catch((err) => {
-    emitGroup(group.id, {
-      type: "error",
-      message: err instanceof Error ? err.message : String(err),
-    });
-  });
-
   return group;
 }
 
 /**
- * Run every candidate of a group concurrently.
- *
- * Candidates share ONE in-memory group object as the source of truth and a
- * serialized write queue, so parallel status updates never clobber each other
- * (a read-modify-write race when each task reloaded the file independently).
+ * Run every candidate of a group concurrently. Returns when all settle.
+ * The caller (entry) runs this in a `waitUntil`/DO context so it survives the
+ * HTTP response.
  */
-async function runGroupJob(group: GenerationGroup): Promise<void> {
+export async function runGroupJob(groupId: string): Promise<void> {
+  const group = await store.loadGroup(groupId);
+  if (!group) throw new Error(`Group ${groupId} not found`);
+
   const groupLog = log.child({ sys: "group", groupId: group.id });
   groupLog.info(
     { tries: group.candidates.length, prompt: group.prompt },
     "group: starting tries",
   );
 
-  // Serialize all persistence behind a single chained promise.
   let writeChain: Promise<unknown> = Promise.resolve();
   const persist = (candidate: GenerationCandidate) => {
     emitGroup(group.id, { type: "candidate", candidate });
@@ -260,7 +211,6 @@ async function runGroupJob(group: GenerationGroup): Promise<void> {
   emitGroup(group.id, { type: "done" });
 }
 
-/** Generate a single candidate clip, mutating the shared group in place. */
 async function runCandidate(
   group: GenerationGroup,
   candidate: GenerationCandidate,
@@ -273,8 +223,8 @@ async function runCandidate(
 
   try {
     const result = await videoEngine.generateVideo({ prompt: group.prompt });
-    const rel = join("candidates", `${candidate.id}.mp4`);
-    await Bun.write(store.groupPath(group.id, rel), result.video);
+    const rel = `candidates/${candidate.id}.mp4`;
+    await store.putBytes(store.groupPath(group.id, rel), result.video, "video/mp4");
     candidate.status = "done";
     candidate.videoPath = rel;
     candidate.finishedAt = now();
@@ -292,10 +242,6 @@ async function runCandidate(
   }
 }
 
-/**
- * Promote a finished candidate into a full, frame-split editable project.
- * The candidate clip is copied in and ingested exactly like an upload/Veo.
- */
 export async function promoteCandidate(
   groupId: string,
   candidateId: string,
@@ -308,13 +254,14 @@ export async function promoteCandidate(
     throw new Error("Candidate is not ready to promote");
   }
 
-  const bytes = await Bun.file(
+  const bytes = await store.getBytes(
     store.groupPath(groupId, candidate.videoPath),
-  ).bytes();
+  );
+  if (!bytes) throw new Error("Candidate clip missing");
   const project = await createVeoProject(
     `${group.name} · ${candidateId.slice(0, 4)}`,
     group.prompt,
-    bytes,
+    new Uint8Array(bytes),
   );
 
   candidate.promotedProjectId = project.id;
@@ -325,7 +272,7 @@ export async function promoteCandidate(
 export const listGroups = store.listGroups;
 export const getGroup = store.loadGroup;
 
-/** ---- Operations ---- */
+/* ---- Operations ---- */
 
 export async function addOperation(
   projectId: string,
@@ -338,7 +285,7 @@ export async function addOperation(
 ): Promise<Operation> {
   const manifest = await mustLoad(projectId);
   const op: Operation = {
-    id: randomUUID(),
+    id: uuid(),
     label: input.label,
     selection: {
       indices: [...new Set(input.selection.indices)].sort((a, b) => a - b),
@@ -353,45 +300,10 @@ export async function addOperation(
 }
 
 /**
- * Begin an operation job in the BACKGROUND and return its initial run record
- * immediately (so the HTTP request never blocks for the full, possibly
- * minutes-long, morph). Progress is streamed over SSE under jobId = operationId.
- *
- * NOTE: this is the kind of durable background work Cloudflare Workflows /
- * Durable Objects handle natively; here we approximate it with a fire-and-forget
- * promise on a single long-lived Bun process.
+ * Run an operation end-to-end: fan out per-frame edits, persist + emit progress.
+ * The entry runs this detached (waitUntil/DO) so the HTTP request can return
+ * immediately with the initial "running" run from `startOperationJob`.
  */
-export async function startOperationJob(
-  projectId: string,
-  operationId: string,
-): Promise<OperationRun> {
-  const manifest = await mustLoad(projectId);
-  const op = manifest.operations.find((o) => o.id === operationId);
-  if (!op) throw new Error(`Operation ${operationId} not found`);
-
-  // Persist a "running" record up front so the client gets immediate confirmation
-  // and a re-fetch reflects the in-flight state.
-  const run: OperationRun = {
-    operationId: op.id,
-    status: "running",
-    results: [],
-    startedAt: now(),
-  };
-  upsertRun(manifest, run);
-  await store.saveManifest(manifest);
-
-  // Run the actual job detached; it persists + emits its own terminal state.
-  runOperationJob(projectId, operationId).catch((err) => {
-    log.error(
-      { sys: "op", opId: operationId, ...errInfo(err) },
-      "background operation job failed",
-    );
-  });
-
-  return run;
-}
-
-/** Run an operation; streams progress under jobId = operationId. */
 export async function runOperationJob(
   projectId: string,
   operationId: string,
@@ -399,9 +311,6 @@ export async function runOperationJob(
   const manifest = await mustLoad(projectId);
   const op = manifest.operations.find((o) => o.id === operationId);
   if (!op) throw new Error(`Operation ${operationId} not found`);
-
-  const editsDir = store.projectPath(projectId, join("edits", op.id));
-  await Bun.$`mkdir -p ${editsDir}`;
 
   const run: OperationRun = {
     operationId: op.id,
@@ -416,19 +325,23 @@ export async function runOperationJob(
     const results = await runOperation(op, {
       engine: imageEngine,
       loadFrame: async (index) => {
-        const file = Bun.file(
-          store.projectPath(projectId, join("frames", store.frameName(index))),
+        const bytes = await store.getBytes(
+          store.projectPath(projectId, `frames/${store.frameName(index)}`),
         );
-        return new Uint8Array(await file.arrayBuffer());
+        if (!bytes) throw new Error(`frame ${index} missing`);
+        return new Uint8Array(bytes);
       },
       saveEdit: async (index, bytes) => {
-        const rel = join("edits", op.id, store.frameName(index));
-        await Bun.write(store.projectPath(projectId, rel), bytes);
+        const rel = `edits/${op.id}/${store.frameName(index)}`;
+        await store.putBytes(
+          store.projectPath(projectId, rel),
+          bytes,
+          "image/png",
+        );
         return rel;
       },
       onProgress: (done, total, lastIndex) =>
         emit(op.id, { type: "progress", done, total, lastIndex }),
-      // Force every edit back to the source video's exact resolution.
       width: manifest.video.width,
       height: manifest.video.height,
     });
@@ -447,7 +360,6 @@ export async function runOperationJob(
           opId: op.id,
           failed: failed.length,
           total: results.length,
-          // Surface the distinct error messages so the cause is in the log.
           errors: [...new Set(failed.map((f) => f.error))],
         },
         "operation completed with frame errors",
@@ -466,43 +378,42 @@ export async function runOperationJob(
     upsertRun(manifest, run);
     await store.saveManifest(manifest);
     emit(op.id, { type: "error", message: run.error });
-    log.error(
-      { sys: "op", opId: op.id, ...errInfo(err) },
-      "operation job threw",
-    );
+    log.error({ sys: "op", opId: op.id, ...errInfo(err) }, "operation job threw");
     throw err;
   }
 }
 
-/** ---- Render / stitch ---- */
+/** Persist a "running" run up front; the entry runs the job detached. */
+export async function startOperationJob(
+  projectId: string,
+  operationId: string,
+): Promise<OperationRun> {
+  const manifest = await mustLoad(projectId);
+  const op = manifest.operations.find((o) => o.id === operationId);
+  if (!op) throw new Error(`Operation ${operationId} not found`);
+  const run: OperationRun = {
+    operationId: op.id,
+    status: "running",
+    results: [],
+    startedAt: now(),
+  };
+  upsertRun(manifest, run);
+  await store.saveManifest(manifest);
+  return run;
+}
+
+/* ---- Render / stitch ---- */
 
 /** Latest successful edit per frame index across all runs (last run wins). */
 function collectLatestEdits(manifest: ProjectManifest): Map<number, string> {
   const latest = new Map<number, string>();
   for (const run of manifest.runs) {
-    const usable = run.status === "complete" || run.status === "error";
-    if (!usable) continue;
+    if (run.status !== "complete" && run.status !== "error") continue;
     for (const r of run.results) {
       if (r.status === "ok") latest.set(r.index, r.path);
     }
   }
   return latest;
-}
-
-/** Copy originals (overlaid with edits when compositing) into a flat stage dir. */
-async function stageFrames(
-  projectId: string,
-  manifest: ProjectManifest,
-  stageDir: string,
-  composite: boolean,
-): Promise<void> {
-  await Bun.$`mkdir -p ${stageDir}`;
-  const edits = composite ? collectLatestEdits(manifest) : new Map();
-  for (const frame of manifest.frames) {
-    const src = edits.get(frame.index) ?? frame.path;
-    const dest = join(stageDir, store.frameName(frame.index));
-    await Bun.$`cp ${store.projectPath(projectId, src)} ${dest}`;
-  }
 }
 
 export async function render(
@@ -511,23 +422,21 @@ export async function render(
 ): Promise<RenderOutput> {
   const manifest = await mustLoad(projectId);
 
-  const renderId = randomUUID().slice(0, 8);
-  const stageDir = store.projectPath(
-    projectId,
-    join("outputs", `stage_${renderId}`),
+  // Assemble the ordered frame KEYS (originals, overlaid with latest edits).
+  // The Container reads them from R2 directly and writes the mp4 back to R2.
+  const edits = opts.composite ? collectLatestEdits(manifest) : new Map();
+  const frameKeys = manifest.frames.map((frame) =>
+    store.projectPath(projectId, edits.get(frame.index) ?? frame.path),
   );
-  await stageFrames(projectId, manifest, stageDir, opts.composite);
 
-  const outRel = join("outputs", `render_${renderId}.mp4`);
+  const renderId = uuid().slice(0, 8);
+  const outRel = `outputs/render_${renderId}.mp4`;
   await media.stitchFrames({
-    framesDir: stageDir,
-    pattern: "frame_%04d.png",
+    frameKeys,
+    outKey: store.projectPath(projectId, outRel),
     fps: manifest.video.fps || 24,
-    outPath: store.projectPath(projectId, outRel),
-    audioFrom: store.projectPath(projectId, manifest.videoPath),
+    audioKey: store.projectPath(projectId, manifest.videoPath),
   });
-
-  await Bun.$`rm -rf ${stageDir}`;
 
   const output: RenderOutput = {
     id: renderId,
@@ -540,7 +449,7 @@ export async function render(
   return output;
 }
 
-/** ---- helpers ---- */
+/* ---- helpers ---- */
 
 async function mustLoad(id: string): Promise<ProjectManifest> {
   const m = await store.loadManifest(id);
@@ -557,7 +466,6 @@ function upsertRun(manifest: ProjectManifest, run: OperationRun) {
 export const list = store.listProjects;
 export const get = store.loadManifest;
 
-/** Permanently delete a project and all its media. Idempotent. */
 export async function deleteProject(projectId: string): Promise<void> {
   log.info({ sys: "project", projectId }, "deleting project");
   await store.deleteProject(projectId);

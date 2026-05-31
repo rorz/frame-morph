@@ -7,11 +7,20 @@
  * reframing or replying conversationally.
  */
 
-import { generateText } from "ai";
 import { errInfo, log } from "../log.ts";
-import { AI_STUB, NANO_BANANA_MODEL, vertex } from "./provider.ts";
+import { AI_STUB, NANO_BANANA_MODEL, vertexPost } from "./provider.ts";
 
-const imageLog = log.child({ sys: "image", model: NANO_BANANA_MODEL });
+const imageLog = log.child({ sys: "image" });
+
+const toB64 = (b: Uint8Array) => {
+  let s = "";
+  for (let i = 0; i < b.length; i += 0x8000) {
+    s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  }
+  return btoa(s);
+};
+const fromB64 = (s: string) =>
+  Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 /** Concrete-pixel size instruction. Stating exact W×H works far better than
  * "same as input" (this is what reliably holds resolution in AI Studio too). */
@@ -70,15 +79,11 @@ export interface ImageEngine {
   editFrame(input: EditFrameInput): Promise<EditFrameOutput>;
 }
 
-/** Stub engine: returns the input image unchanged. For offline end-to-end runs. */
-const stubEngine: ImageEngine = {
-  editFrame({ image, mediaType }) {
-    return Promise.resolve({ image, mediaType: mediaType ?? "image/png" });
-  },
-};
-
 const vertexEngine: ImageEngine = {
   async editFrame({ image, prompt, mediaType = "image/png", width, height }) {
+    // Stub passthrough for offline runs (checked per-call since env is bound
+    // per-request on Workers, not at module load).
+    if (AI_STUB()) return { image, mediaType };
     imageLog.debug(
       { promptChars: prompt.length, mediaType },
       "editFrame: requesting",
@@ -86,52 +91,46 @@ const vertexEngine: ImageEngine = {
     const startedAt = Date.now();
     try {
       const aspectRatio = nearestAspectRatio(width, height);
-      const result = await generateText({
-        model: vertex(NANO_BANANA_MODEL),
-        messages: [
+      const json = (await vertexPost(NANO_BANANA_MODEL(), "generateContent", {
+        contents: [
           {
             role: "user",
-            content: [
+            parts: [
               {
-                type: "text",
                 text: `Apply this edit to the image: ${prompt}${sizeInstruction(width, height)}`,
               },
-              { type: "image", image, mediaType },
+              { inlineData: { mimeType: mediaType, data: toB64(image) } },
             ],
           },
         ],
-        providerOptions: {
-          google: {
-            // Force an image response (not a chat reply) and pin the output
-            // aspect ratio so the model can't reframe to its own default.
-            responseModalities: ["IMAGE"],
-            ...(aspectRatio ? { imageConfig: { aspectRatio } } : {}),
-          },
+        generationConfig: {
+          responseModalities: ["IMAGE"],
+          ...(aspectRatio ? { imageConfig: { aspectRatio } } : {}),
         },
-      });
+      })) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ inlineData?: { mimeType: string; data: string } }> };
+          finishReason?: string;
+        }>;
+      };
 
-      const file = result.files.find((f) => f.mediaType.startsWith("image/"));
-      if (!file) {
+      const part = json.candidates?.[0]?.content?.parts?.find(
+        (p) => p.inlineData?.mimeType.startsWith("image/"),
+      );
+      if (!part?.inlineData) {
         imageLog.error(
-          {
-            files: result.files.map((f) => f.mediaType),
-            finishReason: result.finishReason,
-            text: result.text?.slice(0, 500),
-          },
+          { finishReason: json.candidates?.[0]?.finishReason },
           "editFrame: model returned no image",
         );
         throw new Error("Nano Banana returned no image");
       }
 
+      const out = fromB64(part.inlineData.data);
       imageLog.info(
-        {
-          bytes: file.uint8Array.length,
-          mediaType: file.mediaType,
-          ms: Date.now() - startedAt,
-        },
+        { bytes: out.length, mediaType: part.inlineData.mimeType, ms: Date.now() - startedAt },
         "editFrame: ok",
       );
-      return { image: file.uint8Array, mediaType: file.mediaType };
+      return { image: out, mediaType: part.inlineData.mimeType };
     } catch (err) {
       imageLog.error(errInfo(err), "editFrame: model call failed");
       throw err;
@@ -139,4 +138,4 @@ const vertexEngine: ImageEngine = {
   },
 };
 
-export const imageEngine: ImageEngine = AI_STUB ? stubEngine : vertexEngine;
+export const imageEngine: ImageEngine = vertexEngine;

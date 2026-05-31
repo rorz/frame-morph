@@ -1,274 +1,181 @@
 /**
- * Media engine — thin, decoupled wrappers around the ffmpeg/ffprobe binaries.
+ * Media engine — drives the ffmpeg Container with KEY-based jobs.
  *
- * Nothing here knows about the AI engine or the HTTP layer. It speaks only in
- * file paths and `VideoMeta`. This is the module that would lift into a
- * Cloudflare Container (or any worker box) unchanged for a hosted v2.
+ * Bytes never cross the Worker/DO boundary (which is capped at 32 MiB RPC).
+ * Instead the Worker sends the Container small JSON jobs referencing R2 keys
+ * plus a callback base URL + token; the Container streams inputs from, and
+ * outputs to, the Worker's /internal/r2/<key> routes. This stays under all
+ * limits and works identically in `wrangler dev` (Miniflare) and production.
  */
 
-import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { VideoMeta } from "../domain/types.ts";
-import { env } from "../env.ts";
+import type { FfmpegContainer } from "./container.ts";
 
-const FFMPEG = env.FFMPEG_PATH;
-const FFPROBE = env.FFPROBE_PATH;
+interface FfmpegConfig {
+  binding: DurableObjectNamespace<FfmpegContainer>;
+  /** Base URL the Container uses to reach the Worker's /internal/r2 routes. */
+  callbackBase: string;
+  /** Bearer token guarding those routes. */
+  token: string;
+}
+
+let cfg: FfmpegConfig | null = null;
+
+export function initFfmpeg(c: FfmpegConfig): void {
+  cfg = c;
+}
 
 class FfmpegError extends Error {
-  readonly code: number | null;
-  readonly stderr: string;
-
-  constructor(message: string, code: number | null, stderr: string) {
+  constructor(message: string) {
     super(message);
     this.name = "FfmpegError";
-    this.code = code;
-    this.stderr = stderr;
   }
 }
 
-interface RunResult {
-  stdout: string;
-  stderr: string;
-}
-
-async function run(bin: string, args: string[]): Promise<RunResult> {
-  const proc = Bun.spawn([bin, ...args], {
-    stdout: "pipe",
-    stderr: "pipe",
+/** Common job envelope sent to every Container endpoint. */
+function envelope(extra: Record<string, unknown>): string {
+  if (!cfg) throw new FfmpegError("ffmpeg accessed before initFfmpeg()");
+  return JSON.stringify({
+    callbackBase: cfg.callbackBase,
+    token: cfg.token,
+    ...extra,
   });
-
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-
-  if (code !== 0) {
-    throw new FfmpegError(`${bin} exited with code ${code}`, code, stderr);
-  }
-  return { stdout, stderr };
 }
 
-/** Parse a fraction like "24/1" or "30000/1001" into a number. */
-function parseFps(raw: string): number {
-  const [num, den] = raw.split("/").map(Number);
-  if (!(num && den)) return Number(raw) || 0;
-  return num / den;
+/** POST a JSON job to the Container via the DO's ready-guaranteed `run`. */
+async function call(path: string, body: string): Promise<unknown> {
+  if (!cfg) throw new FfmpegError("ffmpeg accessed before initFfmpeg()");
+  const stub = cfg.binding.get(cfg.binding.idFromName("ffmpeg"));
+  const res = await stub.run(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body,
+  });
+  if (!res.ok) {
+    throw new FfmpegError(
+      `ffmpeg ${path} -> ${res.status}: ${(await res.text()).slice(0, 400)}`,
+    );
+  }
+  return res.json();
 }
 
-/** Probe a video for the metadata we care about. */
-export async function probe(videoPath: string): Promise<VideoMeta> {
-  const { stdout } = await run(FFPROBE, [
-    "-v",
-    "error",
-    "-select_streams",
-    "v:0",
-    "-show_entries",
-    "stream=width,height,r_frame_rate,nb_frames,codec_name:format=duration",
-    "-of",
-    "json",
-    videoPath,
-  ]);
-
-  const json = JSON.parse(stdout) as {
-    streams?: Array<{
-      width?: number;
-      height?: number;
-      r_frame_rate?: string;
-      nb_frames?: string;
-      codec_name?: string;
-    }>;
-    format?: { duration?: string };
-  };
-
-  const stream = json.streams?.[0];
-  if (!stream) {
-    throw new FfmpegError("ffprobe found no video stream", 0, "");
-  }
-
-  const fps = parseFps(stream.r_frame_rate ?? "0/1");
-  const durationSec = Number(json.format?.duration ?? 0);
-  // nb_frames is unreliable for some containers; fall back to fps * duration.
-  const reported = Number(stream.nb_frames ?? 0);
-  const frameCount =
-    reported > 0 ? reported : Math.round(fps * durationSec) || 0;
-
-  return {
-    width: stream.width ?? 0,
-    height: stream.height ?? 0,
-    fps,
-    frameCount,
-    durationSec,
-    codec: stream.codec_name ?? "unknown",
-  };
+/** Probe a source video (already in R2) for metadata. */
+export async function probe(srcKey: string): Promise<VideoMeta> {
+  return (await call("/probe", envelope({ srcKey }))) as VideoMeta;
 }
 
 /**
- * Split a video into PNG frames named frame_0001.png ... in `outDir`.
- * Returns the number of frames written.
+ * Split a source video into PNG frames written to R2 under `framePrefix`
+ * (e.g. "projects/<id>/frames/"). Returns the number of frames written.
  */
 export async function splitFrames(
-  videoPath: string,
-  outDir: string,
+  srcKey: string,
+  framePrefix: string,
 ): Promise<number> {
-  await Bun.$`mkdir -p ${outDir}`;
-  await run(FFMPEG, [
-    "-i",
-    videoPath,
-    "-y",
-    // Keep PTS ordering; one PNG per frame.
-    `${outDir}/frame_%04d.png`,
-  ]);
-
-  const glob = new Bun.Glob("frame_*.png");
-  let count = 0;
-  for await (const _ of glob.scan({ cwd: outDir })) count++;
-  return count;
+  const r = (await call("/split", envelope({ srcKey, framePrefix }))) as {
+    count: number;
+  };
+  return r.count;
 }
 
-/** Generate a downscaled thumbnail filmstrip for fast UI scrubbing. */
+/** Generate thumbnails for frames under `framePrefix` -> `thumbPrefix`. */
 export async function makeThumbnails(
-  framesDir: string,
-  outDir: string,
+  framePrefix: string,
+  thumbPrefix: string,
+  count: number,
   height = 90,
 ): Promise<void> {
-  await Bun.$`mkdir -p ${outDir}`;
-  await run(FFMPEG, [
-    "-i",
-    `${framesDir}/frame_%04d.png`,
-    "-y",
-    "-vf",
-    `scale=-1:${height}`,
-    `${outDir}/thumb_%04d.png`,
-  ]);
+  await call(
+    "/thumbnails",
+    envelope({ framePrefix, thumbPrefix, count, height }),
+  );
 }
 
-/**
- * Force-resize a PNG to exact `width`x`height`, ignoring aspect ratio (stretch).
- *
- * The Gemini edit path gives no pixel-exact size control, so models often return
- * a different resolution than the input. We resize the edit back to the source
- * frame's exact dimensions so every frame matches and the stitch never breaks.
- * No-op (returns input) if it already matches.
- */
+/** Resize an R2 PNG to exact dimensions, writing to `outKey`. */
+export async function resizeFrame(
+  srcKey: string,
+  outKey: string,
+  width: number,
+  height: number,
+): Promise<void> {
+  await call("/resize", envelope({ srcKey, outKey, width, height }));
+}
+
+/** Alpha-blend edited over original (both in R2) at weight -> outKey. */
+export async function blendFrames(
+  originalKey: string,
+  editedKey: string,
+  outKey: string,
+  weight: number,
+): Promise<void> {
+  await call(
+    "/blend",
+    envelope({ originalKey, editedKey, outKey, weight }),
+  );
+}
+
+/** Stitch ordered frame keys into an mp4 at `outKey` (optional audio key). */
+export async function stitchFrames(opts: {
+  frameKeys: string[];
+  outKey: string;
+  fps: number;
+  audioKey?: string;
+}): Promise<void> {
+  await call("/stitch", envelope(opts));
+}
+
+/* ---- Small single-frame byte ops (safe under the 32MiB RPC cap) ---- */
+// Used by the per-frame edit path, where each PNG is a few MB. These pass bytes
+// directly (no R2 round-trip) for low latency. NOT for bulk frame sets.
+
+async function callBytes(
+  path: string,
+  body: ArrayBuffer,
+  contentType = "application/octet-stream",
+): Promise<Uint8Array> {
+  if (!cfg) throw new FfmpegError("ffmpeg accessed before initFfmpeg()");
+  const stub = cfg.binding.get(cfg.binding.idFromName("ffmpeg"));
+  const res = await stub.run(path, {
+    method: "POST",
+    headers: { "content-type": contentType },
+    body,
+  });
+  if (!res.ok) {
+    throw new FfmpegError(
+      `ffmpeg ${path} -> ${res.status}: ${(await res.text()).slice(0, 400)}`,
+    );
+  }
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+const toBuf = (b: Uint8Array): ArrayBuffer =>
+  b.byteOffset === 0 && b.byteLength === b.buffer.byteLength
+    ? (b.buffer as ArrayBuffer)
+    : (b.slice().buffer as ArrayBuffer);
+
+/** Resize a single PNG (bytes in, bytes out) to exact dimensions. */
 export async function resizeFramePng(
   png: Uint8Array,
   width: number,
   height: number,
 ): Promise<Uint8Array> {
   if (!(width > 0 && height > 0)) return png;
-  const tmp = join(tmpdir(), `fm-resize-${randomUUID()}`);
-  const inPath = `${tmp}-in.png`;
-  const outPath = `${tmp}-out.png`;
-  try {
-    await Bun.write(inPath, png);
-    await run(FFMPEG, [
-      "-i",
-      inPath,
-      "-y",
-      // Exact target size; setsar=1 keeps square pixels.
-      "-vf",
-      `scale=${width}:${height},setsar=1`,
-      "-frames:v",
-      "1",
-      outPath,
-    ]);
-    return await Bun.file(outPath).bytes();
-  } finally {
-    await Promise.all([
-      Bun.file(inPath)
-        .unlink()
-        .catch(() => undefined),
-      Bun.file(outPath)
-        .unlink()
-        .catch(() => undefined),
-    ]);
-  }
+  return callBytes(`/resize-bytes?w=${width}&h=${height}`, toBuf(png), "image/png");
 }
 
-/**
- * Alpha-composite an edited frame over its original at `weight` (0..1) and
- * return the blended PNG bytes. weight=1 -> pure edit, weight=0 -> pure
- * original. Used to ramp an edit's intensity in/out at selection boundaries
- * ("interlace"), so a morph fades into and out of the surrounding footage.
- */
-export async function blendFrames(
-  originalPng: Uint8Array,
-  editedPng: Uint8Array,
+/** Alpha-blend two single PNGs (bytes) at weight; returns blended bytes. */
+export async function blendFramePng(
+  original: Uint8Array,
+  edited: Uint8Array,
   weight: number,
 ): Promise<Uint8Array> {
   const w = Math.max(0, Math.min(1, weight));
-  const tmp = join(tmpdir(), `fm-blend-${randomUUID()}`);
-  const origPath = `${tmp}-a.png`;
-  const editPath = `${tmp}-b.png`;
-  const outPath = `${tmp}-out.png`;
-
-  try {
-    await Promise.all([
-      Bun.write(origPath, originalPng),
-      Bun.write(editPath, editedPng),
-    ]);
-    await run(FFMPEG, [
-      "-i",
-      origPath, // A: original (bottom)
-      "-i",
-      editPath, // B: edited (top)
-      "-y",
-      "-filter_complex",
-      // Per-channel linear interpolation between original (A) and edit (B).
-      `[0:v][1:v]blend=all_expr='A*(1-${w})+B*${w}'`,
-      "-frames:v",
-      "1",
-      outPath,
-    ]);
-    return await Bun.file(outPath).bytes();
-  } finally {
-    await Promise.all([
-      Bun.file(origPath)
-        .unlink()
-        .catch(() => undefined),
-      Bun.file(editPath)
-        .unlink()
-        .catch(() => undefined),
-      Bun.file(outPath)
-        .unlink()
-        .catch(() => undefined),
-    ]);
-  }
-}
-
-/**
- * Stitch a directory of frames back into a video at the given fps.
- * `pattern` is an ffmpeg input pattern, e.g. "frame_%04d.png".
- */
-export async function stitchFrames(opts: {
-  framesDir: string;
-  pattern: string;
-  fps: number;
-  outPath: string;
-  /** Optional source audio to mux back in. */
-  audioFrom?: string;
-}): Promise<void> {
-  const { framesDir, pattern, fps, outPath, audioFrom } = opts;
-  await Bun.$`mkdir -p ${outPath.substring(0, outPath.lastIndexOf("/"))}`;
-
-  const args = ["-framerate", String(fps), "-i", `${framesDir}/${pattern}`];
-
-  if (audioFrom) {
-    args.push("-i", audioFrom, "-map", "0:v:0", "-map", "1:a:0?", "-shortest");
-  }
-
-  args.push(
-    "-y",
-    "-c:v",
-    "libx264",
-    "-pix_fmt",
-    "yuv420p",
-    "-crf",
-    "18",
-    outPath,
-  );
-
-  await run(FFMPEG, args);
+  // Pack both PNGs into one body: [4-byte origLen][orig][edited].
+  const head = new Uint8Array(4);
+  new DataView(head.buffer).setUint32(0, original.length);
+  const body = new Uint8Array(4 + original.length + edited.length);
+  body.set(head, 0);
+  body.set(original, 4);
+  body.set(edited, 4 + original.length);
+  return callBytes(`/blend-bytes?weight=${w}`, toBuf(body), "application/octet-stream");
 }

@@ -1,124 +1,156 @@
 /**
- * Project store — filesystem layout + manifest persistence.
+ * Project store — R2-backed object storage (replaces the local filesystem).
  *
- * On-disk layout per project (under DATA_DIR/projects/<id>/):
- *   manifest.json          single source of truth
- *   source.<ext>           the source video
- *   frames/frame_0001.png  extracted originals
- *   thumbs/thumb_0001.png  downscaled filmstrip thumbnails
- *   edits/<opId>/frame_0001.png  edited frames per operation
- *   outputs/render_001.mp4 stitched renders
+ * Keys mirror the old on-disk layout as path-like strings:
+ *   projects/<id>/manifest.json
+ *   projects/<id>/source.<ext>
+ *   projects/<id>/frames/frame_0001.png
+ *   projects/<id>/thumbs/thumb_0001.png
+ *   projects/<id>/edits/<opId>/frame_0001.png
+ *   projects/<id>/outputs/render_001.mp4
+ *   groups/<id>/group.json
+ *   groups/<id>/candidates/<cid>.mp4
+ *
+ * R2 has no directories, so the old `ensure*Dirs` calls become no-ops. Function
+ * signatures are preserved so callers are unchanged.
  */
 
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
-import { env } from "../env.ts";
 import type { GenerationGroup, ProjectManifest } from "./types.ts";
 
-const DATA_DIR = env.DATA_DIR;
-const PROJECTS_DIR = join(DATA_DIR, "projects");
-const GROUPS_DIR = join(DATA_DIR, "groups");
+let bucket: R2Bucket | null = null;
 
-function projectDir(id: string): string {
-  return join(PROJECTS_DIR, id);
+/** Bind the R2 bucket from the Worker env (idempotent). */
+export function initStore(media: R2Bucket): void {
+  bucket = media;
 }
 
+function r2(): R2Bucket {
+  if (!bucket) throw new Error("store accessed before initStore()");
+  return bucket;
+}
+
+const PROJECTS = "projects";
+const GROUPS = "groups";
+
+/** Key for a path within a project (e.g. "frames/frame_0001.png"). */
 export function projectPath(id: string, rel: string): string {
-  return join(projectDir(id), rel);
+  return `${PROJECTS}/${id}/${rel}`;
 }
 
-function manifestPath(id: string): string {
-  return projectPath(id, "manifest.json");
+/** Key for a path within a group. */
+export function groupPath(id: string, rel: string): string {
+  return `${GROUPS}/${id}/${rel}`;
 }
 
-export async function ensureProjectDirs(id: string): Promise<void> {
-  const base = projectDir(id);
-  await Promise.all([
-    mkdir(join(base, "frames"), { recursive: true }),
-    mkdir(join(base, "thumbs"), { recursive: true }),
-    mkdir(join(base, "edits"), { recursive: true }),
-    mkdir(join(base, "outputs"), { recursive: true }),
-  ]);
+const manifestPath = (id: string) => projectPath(id, "manifest.json");
+const groupJsonPath = (id: string) => groupPath(id, "group.json");
+
+/* ---- Raw byte helpers (used by service + media serving) ---- */
+
+export async function putBytes(
+  key: string,
+  body: ArrayBuffer | Uint8Array | ReadableStream,
+  contentType?: string,
+): Promise<void> {
+  await r2().put(key, body, {
+    httpMetadata: contentType ? { contentType } : undefined,
+  });
 }
+
+export async function getBytes(key: string): Promise<ArrayBuffer | null> {
+  const obj = await r2().get(key);
+  return obj ? await obj.arrayBuffer() : null;
+}
+
+/** Get an R2 object (for streaming / range serving in media routes). */
+export function getObject(
+  key: string,
+  options?: R2GetOptions,
+): Promise<R2ObjectBody | null> {
+  return r2().get(key, options);
+}
+
+/* ---- Directory ensures: no-ops under R2 (kept for call-site parity) ---- */
+export async function ensureProjectDirs(_id: string): Promise<void> {}
+export async function ensureGroupDirs(_id: string): Promise<void> {}
+
+/* ---- Manifests ---- */
 
 export async function saveManifest(m: ProjectManifest): Promise<void> {
   m.updatedAt = new Date().toISOString();
-  await mkdir(projectDir(m.id), { recursive: true });
-  await Bun.write(manifestPath(m.id), JSON.stringify(m, null, 2));
+  await r2().put(manifestPath(m.id), JSON.stringify(m, null, 2), {
+    httpMetadata: { contentType: "application/json" },
+  });
 }
 
 export async function loadManifest(
   id: string,
 ): Promise<ProjectManifest | null> {
-  const file = Bun.file(manifestPath(id));
-  if (!(await file.exists())) return null;
-  return (await file.json()) as ProjectManifest;
+  const obj = await r2().get(manifestPath(id));
+  return obj ? ((await obj.json()) as ProjectManifest) : null;
 }
 
-/** Permanently remove a project directory (manifest, frames, edits, outputs). */
+/** Permanently remove all objects under a project. */
 export async function deleteProject(id: string): Promise<void> {
-  await Bun.$`rm -rf ${projectDir(id)}`.quiet();
+  await deletePrefix(`${PROJECTS}/${id}/`);
 }
 
 export async function listProjects(): Promise<ProjectManifest[]> {
-  await mkdir(PROJECTS_DIR, { recursive: true });
-  const glob = new Bun.Glob("*/manifest.json");
-  const out: ProjectManifest[] = [];
-  for await (const rel of glob.scan({ cwd: PROJECTS_DIR })) {
-    const file = Bun.file(join(PROJECTS_DIR, rel));
-    out.push((await file.json()) as ProjectManifest);
-  }
-  return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return listJson<ProjectManifest>(`${PROJECTS}/`, "/manifest.json");
 }
+
+/* ---- Groups ---- */
+
+export async function saveGroup(g: GenerationGroup): Promise<void> {
+  g.updatedAt = new Date().toISOString();
+  await r2().put(groupJsonPath(g.id), JSON.stringify(g, null, 2), {
+    httpMetadata: { contentType: "application/json" },
+  });
+}
+
+export async function loadGroup(id: string): Promise<GenerationGroup | null> {
+  const obj = await r2().get(groupJsonPath(id));
+  return obj ? ((await obj.json()) as GenerationGroup) : null;
+}
+
+export async function listGroups(): Promise<GenerationGroup[]> {
+  return listJson<GenerationGroup>(`${GROUPS}/`, "/group.json");
+}
+
+/* ---- Helpers ---- */
 
 /** 1-based index -> zero-padded frame filename (matches ffmpeg %04d). */
 export function frameName(index: number): string {
   return `frame_${String(index).padStart(4, "0")}.png`;
 }
 
-/* ----------------------------------------------------------------------------
- * Veo generation groups.
- *
- * On-disk layout per group (under DATA_DIR/groups/<id>/):
- *   group.json              the group + candidate statuses
- *   candidates/<cid>.mp4    each finished candidate clip
- * ------------------------------------------------------------------------- */
-
-function groupDir(id: string): string {
-  return join(GROUPS_DIR, id);
-}
-
-export function groupPath(id: string, rel: string): string {
-  return join(groupDir(id), rel);
-}
-
-function groupJsonPath(id: string): string {
-  return groupPath(id, "group.json");
-}
-
-export async function ensureGroupDirs(id: string): Promise<void> {
-  await mkdir(join(groupDir(id), "candidates"), { recursive: true });
-}
-
-export async function saveGroup(g: GenerationGroup): Promise<void> {
-  g.updatedAt = new Date().toISOString();
-  await mkdir(groupDir(g.id), { recursive: true });
-  await Bun.write(groupJsonPath(g.id), JSON.stringify(g, null, 2));
-}
-
-export async function loadGroup(id: string): Promise<GenerationGroup | null> {
-  const file = Bun.file(groupJsonPath(id));
-  if (!(await file.exists())) return null;
-  return (await file.json()) as GenerationGroup;
-}
-
-export async function listGroups(): Promise<GenerationGroup[]> {
-  await mkdir(GROUPS_DIR, { recursive: true });
-  const glob = new Bun.Glob("*/group.json");
-  const out: GenerationGroup[] = [];
-  for await (const rel of glob.scan({ cwd: GROUPS_DIR })) {
-    const file = Bun.file(join(GROUPS_DIR, rel));
-    out.push((await file.json()) as GenerationGroup);
-  }
+/** Load + parse every JSON object under `prefix` whose key ends with `suffix`. */
+async function listJson<T extends { createdAt: string }>(
+  prefix: string,
+  suffix: string,
+): Promise<T[]> {
+  const out: T[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await r2().list({ prefix, cursor, limit: 1000 });
+    for (const o of page.objects) {
+      if (!o.key.endsWith(suffix)) continue;
+      const obj = await r2().get(o.key);
+      if (obj) out.push((await obj.json()) as T);
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
   return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+/** Delete every object under a key prefix (R2 has no recursive delete). */
+async function deletePrefix(prefix: string): Promise<void> {
+  let cursor: string | undefined;
+  do {
+    const page = await r2().list({ prefix, cursor, limit: 1000 });
+    if (page.objects.length > 0) {
+      await r2().delete(page.objects.map((o) => o.key));
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
 }
